@@ -1,0 +1,105 @@
+name: release
+
+# Build and publish release binaries when a version tag is pushed.
+# Both binaries (control-plane + caddy) are pure Go (CGO_ENABLED=0), so all
+# platforms are cross-compiled on a single Linux runner — no macOS runner needed.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write # required to create the GitHub Release and upload assets
+
+env:
+  CADDY_VERSION: v2.8.4 # keep in sync with build/build-caddy.sh
+
+jobs:
+  build:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true # if any platform fails, cancel the rest — no partial release
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod # matches the version declared in go.mod (go 1.25)
+          cache: false # use the explicit actions/cache step below
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+
+      - name: Install xcaddy
+        run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+
+      - name: Build artifacts
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          dist="team-gateway_${GOOS}_${GOARCH}"
+          mkdir -p "$dist"
+
+          echo "==> building control-plane ($GOOS/$GOARCH)"
+          go build -trimpath -ldflags "-s -w" -o "$dist/control-plane" ./cmd/control-plane
+
+          # Build custom caddy with no DNS provider baked in (on-demand TLS only,
+          # matching the empty-DNS_PROVIDER branch of build/build-caddy.sh).
+          echo "==> building caddy ($GOOS/$GOARCH)"
+          xcaddy build "$CADDY_VERSION" --output "$dist/caddy"
+
+          tar -czf "${dist}.tar.gz" "$dist"
+          echo "built ${dist}.tar.gz"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: team-gateway_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: team-gateway_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build # only runs if all matrix builds succeeded
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true # flatten all artifacts into dist/
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum team-gateway_*.tar.gz > checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            dist/team-gateway_*.tar.gz
+            dist/checksums.txt
+          fail_on_unmatched_files: true
