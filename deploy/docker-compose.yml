@@ -1,0 +1,107 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${PG_DB}
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    command: ["start", "--hostname-strict=false", "--http-enabled=true"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/${PG_DB}
+      KC_DB_USERNAME: ${PG_USER}
+      KC_DB_PASSWORD: ${PG_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+  control-plane:
+    build:
+      context: ..
+      dockerfile: build/control-plane.Dockerfile
+    environment:
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: ${PG_DB}
+      PG_USER: ${PG_USER}
+      PG_PASSWORD: ${PG_PASSWORD}
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_DB: "0"
+      SESSION_TTL: ${SESSION_TTL:-12h}
+      JWT_EXP: ${JWT_EXP:-5m}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY}
+      KC_ISSUER: ${KC_ISSUER}
+      KC_CLIENT_ID: ${KC_CLIENT_ID}
+      KC_CLIENT_SECRET: ${KC_CLIENT_SECRET}
+      KC_REDIRECT_URI: ${KC_REDIRECT_URI}
+      BASE_DOMAIN: ${BASE_DOMAIN}
+      RESERVED_PREFIX: ${RESERVED_PREFIX:-team}
+      CADDY_ADMIN: caddy:2019
+      DNS_PROVIDER: ${DNS_PROVIDER:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      keycloak:
+        condition: service_started
+
+  caddy:
+    build:
+      context: ..
+      dockerfile: build/caddy.Dockerfile
+      args:
+        DNS_PROVIDER: ${DNS_PROVIDER:-}
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.bootstrap", "--adapter", "caddyfile"]
+    # Admin API note (containerized deviation from "127.0.0.1:2019 only"):
+    # the control plane runs in a SEPARATE container, so it must reach the admin
+    # API over the compose network (CADDY_ADMIN=caddy:2019). The bootstrap config
+    # therefore binds admin to 0.0.0.0:2019 — but we DO NOT publish port 2019 to
+    # the host, so it stays on the internal network only. Same intent as the
+    # design's rule (never expose admin to the outside), enforced by topology.
+    # Cross-host would additionally require mTLS on the admin endpoint.
+    environment:
+      DNS_API_TOKEN: ${DNS_API_TOKEN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.bootstrap:/etc/caddy/Caddyfile.bootstrap:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on:
+      control-plane:
+        condition: service_started
+
+volumes:
+  pgdata:
+  redisdata:
+  caddydata:
+  caddyconfig:

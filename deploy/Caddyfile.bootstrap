@@ -1,0 +1,17 @@
+# Bootstrap config: only defines the admin endpoint so the control plane can
+# push the real, rendered config via POST /load on startup (design D1/D10).
+#
+# Admin binds 0.0.0.0:2019 for reachability from the control-plane container,
+# but port 2019 is NOT published to the host (see docker-compose.yml), keeping
+# it on the internal network only.
+{
+	admin 0.0.0.0:2019
+	on_demand_tls {
+		ask http://control-plane:8000/team/tls-check
+	}
+}
+
+# Placeholder site until the control plane loads the rendered config.
+:80 {
+	respond "team-gateway starting" 200
+}
